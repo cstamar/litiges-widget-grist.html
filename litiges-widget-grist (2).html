@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Litiges — Widget Grist</title>
+
+<!--
+  WIDGET DE GESTION DES LITIGES POUR GRIST
+  =======================================================================
+  Fichier unique, autonome. Aucune dépendance externe autre que l'API
+  officielle de Grist (grist-plugin-api.js). Ce widget lit UNIQUEMENT la
+  table sur laquelle il est posé ("read table") — aucun accès élargi au
+  document, aucune donnée envoyée à l'extérieur.
+
+  Colonnes attendues (mappables dans la configuration du widget) :
+    - Titre           (Texte)              : objet du litige
+    - Projet          (Texte)              : nom du projet / lot concerné
+    - Statut          (Choix ou Texte)     : Ouvert / En négociation /
+                                              Contentieux / Résolu / Clos
+    - Tache           (Texte, optionnel)   : tâche précise concernée
+    - PartieAdverse   (Texte, optionnel)
+    - Description     (Texte, optionnel)
+    - Priorite        (Choix/Texte, optionnel) : Faible / Moyenne / Élevée
+    - Montant         (Numeric, optionnel) : montant en jeu (€)
+    - DateOuverture   (Date, optionnel)
+    - DateResolution  (Date, optionnel)
+    - Responsable     (Texte, optionnel)
+    - Historique      (Texte long, optionnel) : une entrée par ligne,
+                        idéalement au format "JJ/MM/AAAA - texte"
+    - Documents       (Texte, optionnel) : liens/URLs séparés par une
+                        virgule ou un retour à la ligne
+-->
+
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+
+<style>
+  :root {
+    --bleu-france:   #000091;
+    --bleu-clair:     #6a6af4;
+    --gris-fond:      #f6f6f6;
+    --gris-bordure:   #e3e3fd;
+    --gris-texte:     #3a3a3a;
+    --blanc:          #ffffff;
+    --vert-succes:    #18753c;
+    --rouge-retard:   #e1000f;
+    --orange-attente: #b34000;
+    --violet-contentieux: #6e445a;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0; padding: 0;
+    font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    color: var(--gris-texte);
+    background: var(--blanc);
+    font-size: 14px;
+  }
+
+  #app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* --- Barre d'outils / filtres --- */
+  #toolbar {
+    padding: 10px 14px;
+    border-bottom: 2px solid var(--bleu-france);
+    flex-shrink: 0;
+  }
+
+  #toolbar .titre {
+    font-weight: 700;
+    color: var(--bleu-france);
+    font-size: 15px;
+    margin-bottom: 8px;
+  }
+
+  .ligne-filtres {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .filtre-statut {
+    border: 1px solid var(--bleu-france);
+    background: var(--blanc);
+    color: var(--bleu-france);
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    border-radius: 12px;
+  }
+  .filtre-statut.actif { background: var(--bleu-france); color: var(--blanc); }
+
+  select#filtre-projet {
+    border: 1px solid var(--gris-bordure);
+    border-radius: 2px;
+    padding: 4px 8px;
+    font-size: 12px;
+    color: var(--gris-texte);
+    margin-left: auto;
+  }
+
+  /* --- Bandeau de stats --- */
+  #bandeau-stats {
+    display: flex;
+    gap: 10px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--gris-bordure);
+    flex-shrink: 0;
+  }
+
+  .stat-globale {
+    background: var(--gris-fond);
+    border-radius: 3px;
+    padding: 8px 14px;
+    text-align: center;
+    flex: 1;
+  }
+
+  .stat-globale .valeur { font-size: 18px; font-weight: 700; color: var(--bleu-france); }
+  .stat-globale .valeur.alerte { color: var(--rouge-retard); }
+  .stat-globale .libelle { font-size: 11px; color: #5a5a5a; margin-top: 2px; }
+
+  /* --- Liste des litiges --- */
+  #liste-litiges {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 14px;
+  }
+
+  .groupe-projet { margin-bottom: 18px; }
+
+  .titre-groupe-projet {
+    font-weight: 700;
+    color: var(--bleu-france);
+    font-size: 13px;
+    margin-bottom: 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--gris-bordure);
+  }
+
+  .carte-litige {
+    border: 1px solid var(--gris-bordure);
+    border-left: 4px solid var(--bleu-clair);
+    border-radius: 3px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    cursor: pointer;
+    background: var(--blanc);
+    transition: background 0.1s;
+  }
+  .carte-litige:hover { background: var(--gris-fond); }
+
+  .carte-litige.statut-ouvert     { border-left-color: var(--orange-attente); }
+  .carte-litige.statut-negociation { border-left-color: var(--bleu-clair); }
+  .carte-litige.statut-contentieux { border-left-color: var(--violet-contentieux); }
+  .carte-litige.statut-resolu     { border-left-color: var(--vert-succes); }
+  .carte-litige.statut-clos       { border-left-color: #9a9a9a; opacity: 0.75; }
+
+  .ligne-carte-haut {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .titre-litige { font-weight: 700; font-size: 13px; }
+
+  .badge-statut {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 10px;
+    color: var(--blanc);
+    white-space: nowrap;
+  }
+  .badge-statut.statut-ouvert      { background: var(--orange-attente); }
+  .badge-statut.statut-negociation { background: var(--bleu-clair); }
+  .badge-statut.statut-contentieux { background: var(--violet-contentieux); }
+  .badge-statut.statut-resolu      { background: var(--vert-succes); }
+  .badge-statut.statut-clos        { background: #9a9a9a; }
+
+  .ligne-carte-details {
+    display: flex;
+    gap: 14px;
+    font-size: 12px;
+    color: #5a5a5a;
+    margin-top: 4px;
+    flex-wrap: wrap;
+  }
+
+  .ligne-carte-details .alerte-anciennete { color: var(--rouge-retard); font-weight: 700; }
+
+  #etat-vide {
+    display: none;
+    padding: 40px;
+    text-align: center;
+    color: #8a8a8a;
+    font-size: 13px;
+  }
+
+  /* --- Fenêtre modale de détail --- */
+  #fond-modal {
+    display: none;
+    position: fixed; inset: 0;
+    background: rgba(0,0,20,0.45);
+    z-index: 10;
+    align-items: center; justify-content: center;
+  }
+  #fond-modal.visible { display: flex; }
+
+  #contenu-modal {
+    background: var(--blanc);
+    width: min(600px, 92vw);
+    max-height: 85vh;
+    overflow-y: auto;
+    border-top: 4px solid var(--bleu-france);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+    border-radius: 2px;
+  }
+
+  #entete-modal {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--gris-bordure);
+  }
+  #entete-modal h2 { margin: 0; font-size: 16px; color: var(--bleu-france); }
+
+  #bouton-fermer-modal {
+    border: none; background: none; font-size: 20px; line-height: 1;
+    cursor: pointer; color: var(--gris-texte); padding: 4px 8px;
+  }
+  #bouton-fermer-modal:hover { color: var(--bleu-france); }
+
+  #corps-modal { padding: 16px 18px; }
+
+  .bloc-info {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px 16px;
+    font-size: 13px;
+    margin-bottom: 16px;
+  }
+  .bloc-info .champ-libelle { color: #8a8a8a; font-size: 11px; }
+  .bloc-info .champ-valeur { font-weight: 600; }
+
+  .section-modal {
+    margin-top: 16px;
+    border-top: 1px solid var(--gris-bordure);
+    padding-top: 12px;
+  }
+  .section-modal h3 {
+    font-size: 12px;
+    text-transform: uppercase;
+    color: var(--bleu-france);
+    margin: 0 0 8px 0;
+  }
+
+  .description-litige {
+    font-size: 13px;
+    white-space: pre-wrap;
+    line-height: 1.5;
+  }
+
+  /* Timeline historique */
+  .timeline { list-style: none; margin: 0; padding: 0; }
+  .timeline li {
+    position: relative;
+    padding: 0 0 12px 20px;
+    border-left: 2px solid var(--gris-bordure);
+    font-size: 12px;
+  }
+  .timeline li:last-child { border-left-color: transparent; padding-bottom: 0; }
+  .timeline li::before {
+    content: "";
+    position: absolute;
+    left: -5px; top: 2px;
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--bleu-france);
+  }
+  .timeline .date-entree { font-weight: 700; color: var(--bleu-france); margin-right: 6px; }
+
+  .liste-documents { list-style: none; margin: 0; padding: 0; font-size: 12px; }
+  .liste-documents li { margin-bottom: 4px; }
+  .liste-documents a { color: var(--bleu-france); }
+</style>
+</head>
+<body>
+
+<div id="app">
+  <div id="toolbar">
+    <div class="titre">Suivi des litiges</div>
+    <div class="ligne-filtres" id="ligne-filtres">
+      <button class="filtre-statut actif" data-statut="tous">Tous</button>
+      <button class="filtre-statut" data-statut="ouvert">Ouvert</button>
+      <button class="filtre-statut" data-statut="negociation">En négociation</button>
+      <button class="filtre-statut" data-statut="contentieux">Contentieux</button>
+      <button class="filtre-statut" data-statut="resolu">Résolu</button>
+      <button class="filtre-statut" data-statut="clos">Clos</button>
+      <select id="filtre-projet">
+        <option value="tous">Tous les projets</option>
+      </select>
+    </div>
+  </div>
+
+  <div id="bandeau-stats">
+    <div class="stat-globale">
+      <div class="valeur" id="stat-total">–</div>
+      <div class="libelle">Litiges au total</div>
+    </div>
+    <div class="stat-globale">
+      <div class="valeur alerte" id="stat-ouverts">–</div>
+      <div class="libelle">Actifs (non résolus)</div>
+    </div>
+    <div class="stat-globale">
+      <div class="valeur alerte" id="stat-montant">–</div>
+      <div class="libelle">Montant en jeu</div>
+    </div>
+    <div class="stat-globale">
+      <div class="valeur alerte" id="stat-anciens">–</div>
+      <div class="libelle">Ouverts depuis +90 j</div>
+    </div>
+  </div>
+
+  <div id="liste-litiges"></div>
+
+  <div id="etat-vide">
+    Aucun litige à afficher pour ce filtre. Vérifiez le mappage des colonnes
+    dans la configuration du widget, ou ajoutez une ligne avec au moins un
+    Titre, un Projet et un Statut.
+  </div>
+</div>
+
+<div id="fond-modal">
+  <div id="contenu-modal">
+    <div id="entete-modal">
+      <h2 id="titre-modal">Litige</h2>
+      <button id="bouton-fermer-modal" aria-label="Fermer">×</button>
+    </div>
+    <div id="corps-modal">
+      <div class="bloc-info" id="bloc-info-modal"></div>
+
+      <div class="section-modal" id="section-description">
+        <h3>Description</h3>
+        <div class="description-litige" id="texte-description"></div>
+      </div>
+
+      <div class="section-modal" id="section-historique">
+        <h3>Historique des échanges</h3>
+        <ul class="timeline" id="liste-timeline"></ul>
+      </div>
+
+      <div class="section-modal" id="section-documents">
+        <h3>Documents liés</h3>
+        <ul class="liste-documents" id="liste-documents"></ul>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  grist.ready({
+    requiredAccess: "read table",
+    columns: [
+      { name: "Titre", title: "Objet du litige" },
+      { name: "Projet", title: "Projet / Lot" },
+      { name: "Statut", title: "Statut", type: "Any" },
+      { name: "Tache", title: "Tâche concernée", optional: true, type: "Any" },
+      { name: "PartieAdverse", title: "Partie adverse", optional: true, type: "Any" },
+      { name: "Description", title: "Description", optional: true, type: "Any" },
+      { name: "Priorite", title: "Priorité", optional: true, type: "Any" },
+      { name: "Montant", title: "Montant en jeu (€)", optional: true, type: "Numeric" },
+      { name: "DateOuverture", title: "Date d'ouverture", optional: true, type: "Date" },
+      { name: "DateResolution", title: "Date de résolution", optional: true, type: "Date" },
+      { name: "Responsable", title: "Responsable", optional: true, type: "Any" },
+      { name: "Historique", title: "Historique des échanges", optional: true, type: "Any" },
+      { name: "Documents", title: "Documents (liens)", optional: true, type: "Any" }
+    ]
+  });
+
+  var litiges = [];
+  var filtreStatutActif = "tous";
+  var filtreProjetActif = "tous";
+
+  var JOUR_MS = 24 * 60 * 60 * 1000;
+
+  document.querySelectorAll(".filtre-statut").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      document.querySelectorAll(".filtre-statut").forEach(function (b) { b.classList.remove("actif"); });
+      btn.classList.add("actif");
+      filtreStatutActif = btn.getAttribute("data-statut");
+      dessiner();
+    });
+  });
+
+  document.getElementById("filtre-projet").addEventListener("change", function (e) {
+    filtreProjetActif = e.target.value;
+    dessiner();
+  });
+
+  grist.onRecords(function (records, mappings) {
+    var lignes = grist.mapColumnNames(records, mappings) || records;
+    litiges = lignes.map(normaliserLitige).filter(Boolean);
+    remplirFiltreProjets();
+    dessiner();
+  });
+
+  function normaliserLitige(r) {
+    if (!r || !r.Titre) return null;
+    return {
+      id: r.id,
+      titre: r.Titre,
+      projet: (r.Projet || "Sans projet").toString(),
+      tache: (r.Tache || "").toString(),
+      statut: normaliserStatut(r.Statut),
+      partieAdverse: (r.PartieAdverse || "").toString(),
+      description: (r.Description || "").toString(),
+      priorite: (r.Priorite || "").toString(),
+      montant: Number(r.Montant) || 0,
+      dateOuverture: versDate(r.DateOuverture),
+      dateResolution: versDate(r.DateResolution),
+      responsable: (r.Responsable || "").toString(),
+      historique: (r.Historique || "").toString(),
+      documents: (r.Documents || "").toString()
+    };
+  }
+
+  function normaliserStatut(valeur) {
+    var s = (valeur || "").toString().toLowerCase();
+    if (s.indexOf("clos") !== -1) return "clos";
+    if (s.indexOf("résolu") !== -1 || s.indexOf("resolu") !== -1) return "resolu";
+    if (s.indexOf("contentieux") !== -1) return "contentieux";
+    if (s.indexOf("négociation") !== -1 || s.indexOf("negociation") !== -1) return "negociation";
+    return "ouvert";
+  }
+
+  function versDate(valeur) {
+    if (valeur == null || valeur === "") return null;
+    if (typeof valeur === "number") return new Date(valeur * 1000);
+    var d = new Date(valeur);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  var LIBELLES_STATUT = {
+    ouvert: "Ouvert",
+    negociation: "En négociation",
+    contentieux: "Contentieux",
+    resolu: "Résolu",
+    clos: "Clos"
+  };
+
+  function remplirFiltreProjets() {
+    var select = document.getElementById("filtre-projet");
+    var valeurActuelle = select.value;
+    var projets = Array.from(new Set(litiges.map(function (l) { return l.projet; }))).sort();
+    select.innerHTML = '<option value="tous">Tous les projets</option>';
+    projets.forEach(function (p) {
+      var opt = document.createElement("option");
+      opt.value = p;
+      opt.textContent = p;
+      select.appendChild(opt);
+    });
+    if (projets.indexOf(valeurActuelle) !== -1) select.value = valeurActuelle;
+  }
+
+  function dessiner() {
+    dessinerStats();
+    dessinerListe();
+  }
+
+  function dessinerStats() {
+    var actifs = litiges.filter(function (l) { return l.statut !== "resolu" && l.statut !== "clos"; });
+    var montantEnJeu = actifs.reduce(function (s, l) { return s + l.montant; }, 0);
+    var aujourdhui = new Date();
+    var anciens = actifs.filter(function (l) {
+      return l.dateOuverture && (aujourdhui - l.dateOuverture) / JOUR_MS > 90;
+    });
+
+    document.getElementById("stat-total").textContent = litiges.length;
+    document.getElementById("stat-ouverts").textContent = actifs.length;
+    document.getElementById("stat-montant").textContent = formaterMontant(montantEnJeu);
+    document.getElementById("stat-anciens").textContent = anciens.length;
+  }
+
+  function dessinerListe() {
+    var conteneur = document.getElementById("liste-litiges");
+    var etatVide = document.getElementById("etat-vide");
+    conteneur.innerHTML = "";
+
+    var filtres = litiges.filter(function (l) {
+      if (filtreStatutActif !== "tous" && l.statut !== filtreStatutActif) return false;
+      if (filtreProjetActif !== "tous" && l.projet !== filtreProjetActif) return false;
+      return true;
+    });
+
+    if (!filtres.length) {
+      etatVide.style.display = "block";
+      return;
+    }
+    etatVide.style.display = "none";
+
+    var groupes = {};
+    var ordreGroupes = [];
+    filtres.forEach(function (l) {
+      if (!groupes[l.projet]) { groupes[l.projet] = []; ordreGroupes.push(l.projet); }
+      groupes[l.projet].push(l);
+    });
+
+    ordreGroupes.forEach(function (nomProjet) {
+      var blocGroupe = document.createElement("div");
+      blocGroupe.className = "groupe-projet";
+
+      var titreGroupe = document.createElement("div");
+      titreGroupe.className = "titre-groupe-projet";
+      titreGroupe.textContent = nomProjet + " (" + groupes[nomProjet].length + ")";
+      blocGroupe.appendChild(titreGroupe);
+
+      groupes[nomProjet]
+        .slice()
+        .sort(function (a, b) {
+          var da = a.dateOuverture ? a.dateOuverture.getTime() : 0;
+          var db = b.dateOuverture ? b.dateOuverture.getTime() : 0;
+          return db - da;
+        })
+        .forEach(function (l) { blocGroupe.appendChild(construireCarte(l)); });
+
+      conteneur.appendChild(blocGroupe);
+    });
+  }
+
+  function construireCarte(l) {
+    var carte = document.createElement("div");
+    carte.className = "carte-litige statut-" + l.statut;
+    carte.addEventListener("click", function () { ouvrirDetailLitige(l); });
+
+    var joursOuvert = l.dateOuverture ? Math.round((new Date() - l.dateOuverture) / JOUR_MS) : null;
+    var estAncien = joursOuvert !== null && joursOuvert > 90 && l.statut !== "resolu" && l.statut !== "clos";
+
+    var haut = document.createElement("div");
+    haut.className = "ligne-carte-haut";
+    haut.innerHTML =
+      '<span class="titre-litige"></span>' +
+      '<span class="badge-statut statut-' + l.statut + '">' + LIBELLES_STATUT[l.statut] + "</span>";
+    haut.querySelector(".titre-litige").textContent = l.titre;
+    carte.appendChild(haut);
+
+    var details = document.createElement("div");
+    details.className = "ligne-carte-details";
+    var morceaux = [];
+    if (l.partieAdverse) morceaux.push("Partie adverse : " + l.partieAdverse);
+    if (l.montant) morceaux.push(formaterMontant(l.montant));
+    if (l.dateOuverture) morceaux.push("Ouvert le " + l.dateOuverture.toLocaleDateString("fr-FR"));
+    details.innerHTML = morceaux.map(function (m) { return "<span>" + escapeHtml(m) + "</span>"; }).join("");
+    if (estAncien) {
+      var alerteEl = document.createElement("span");
+      alerteEl.className = "alerte-anciennete";
+      alerteEl.textContent = "⚠ Ouvert depuis " + joursOuvert + " j";
+      details.appendChild(alerteEl);
+    }
+    carte.appendChild(details);
+
+    return carte;
+  }
+
+  // ---- Fenêtre modale de détail ----
+  var fondModal = document.getElementById("fond-modal");
+  document.getElementById("bouton-fermer-modal").addEventListener("click", fermerModal);
+  fondModal.addEventListener("click", function (e) { if (e.target === fondModal) fermerModal(); });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") fermerModal(); });
+
+  function fermerModal() { fondModal.classList.remove("visible"); }
+
+  function ouvrirDetailLitige(l) {
+    document.getElementById("titre-modal").textContent = l.titre;
+
+    var bloc = document.getElementById("bloc-info-modal");
+    bloc.innerHTML = "";
+    ajouterChamp(bloc, "Projet / Lot", l.projet);
+    if (l.tache) ajouterChamp(bloc, "Tâche concernée", l.tache);
+    ajouterChamp(bloc, "Statut", LIBELLES_STATUT[l.statut]);
+    if (l.priorite) ajouterChamp(bloc, "Priorité", l.priorite);
+    if (l.partieAdverse) ajouterChamp(bloc, "Partie adverse", l.partieAdverse);
+    if (l.responsable) ajouterChamp(bloc, "Responsable", l.responsable);
+    if (l.montant) ajouterChamp(bloc, "Montant en jeu", formaterMontant(l.montant));
+    if (l.dateOuverture) ajouterChamp(bloc, "Date d'ouverture", l.dateOuverture.toLocaleDateString("fr-FR"));
+    if (l.dateResolution) ajouterChamp(bloc, "Date de résolution", l.dateResolution.toLocaleDateString("fr-FR"));
+
+    var sectionDesc = document.getElementById("section-description");
+    if (l.description) {
+      sectionDesc.style.display = "";
+      document.getElementById("texte-description").textContent = l.description;
+    } else {
+      sectionDesc.style.display = "none";
+    }
+
+    var listeTimeline = document.getElementById("liste-timeline");
+    listeTimeline.innerHTML = "";
+    var entrees = l.historique.split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+    document.getElementById("section-historique").style.display = entrees.length ? "" : "none";
+    entrees.forEach(function (ligne) {
+      var li = document.createElement("li");
+      var correspondance = ligne.match(/^(\d{1,2}\/\d{1,2}\/\d{2,4})\s*[-:]\s*(.*)$/);
+      if (correspondance) {
+        li.innerHTML = '<span class="date-entree"></span><span class="texte-entree"></span>';
+        li.querySelector(".date-entree").textContent = correspondance[1];
+        li.querySelector(".texte-entree").textContent = correspondance[2];
+      } else {
+        li.textContent = ligne;
+      }
+      listeTimeline.appendChild(li);
+    });
+
+    var listeDocs = document.getElementById("liste-documents");
+    listeDocs.innerHTML = "";
+    var docs = l.documents.split(/[,\n]/).map(function (s) { return s.trim(); }).filter(Boolean);
+    document.getElementById("section-documents").style.display = docs.length ? "" : "none";
+    docs.forEach(function (d) {
+      var li = document.createElement("li");
+      if (/^https?:\/\//.test(d)) {
+        var a = document.createElement("a");
+        a.href = d; a.target = "_blank"; a.rel = "noopener noreferrer";
+        a.textContent = d;
+        li.appendChild(a);
+      } else {
+        li.textContent = d;
+      }
+      listeDocs.appendChild(li);
+    });
+
+    fondModal.classList.add("visible");
+  }
+
+  function ajouterChamp(conteneur, libelle, valeur) {
+    var wrap = document.createElement("div");
+    wrap.innerHTML =
+      '<div class="champ-libelle"></div><div class="champ-valeur"></div>';
+    wrap.querySelector(".champ-libelle").textContent = libelle;
+    wrap.querySelector(".champ-valeur").textContent = valeur;
+    conteneur.appendChild(wrap);
+  }
+
+  function formaterMontant(v) { return Math.round(v).toLocaleString("fr-FR") + " €"; }
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+})();
+</script>
+
+</body>
+</html>
